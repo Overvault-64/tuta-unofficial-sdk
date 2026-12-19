@@ -3,7 +3,30 @@
   "extends": [
     "local>tuna-os/.github"
   ],
+  "vulnerabilityAlerts": {
+    "description": "Security fixes skip the throttle and Dashboard hold: any time of day, without the Dashboard hold. The throttle preset's PR limits still apply.",
+    "schedule": [
+      "at any time"
+    ],
+    "minimumReleaseAge": null,
+    "dependencyDashboardApproval": false
+  },
   "packageRules": [
+    {
+      "description": "Keep non-major cargo updates in their own group so cargo's Dependency Dashboard approval hold does not block github-actions and gradle updates in all-non-major.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "pinDigest",
+        "digest"
+      ],
+      "groupName": "cargo non-major dependencies",
+      "groupSlug": "cargo-non-major"
+    },
     {
       "description": "Cargo.lock can only be regenerated after prepare.sh has written prepared/ from the upstream/ submodule, which Renovate does not run: list cargo updates on the Dependency Dashboard instead of opening PRs whose lock file is stale. Update locally with `sh prepare.sh && cargo update -p <crate> && scripts/cargo-sources.sh`.",
       "matchManagers": [

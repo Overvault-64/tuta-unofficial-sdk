@@ -6,16 +6,23 @@ name: renovate-lockfile
 # Renovate's own Cargo branches, bring Cargo.lock and cargo-sources.json in
 # step with the bumped Cargo.toml and push the result.
 #
-# Two jobs, so the write token never shares a runner with code from outside
-# this repository: `resolve` runs prepare.sh, cargo and the PyPI packages
-# cargo-sources.sh installs with a read-only token, and `push` only copies
-# the two files it produced onto the branch.
+# Three jobs, so the write token never shares a runner with code from outside
+# this repository and checks are still surfaced on the PR:
+# - `resolve` runs prepare.sh, cargo and the PyPI packages cargo-sources.sh
+#   installs with a read-only token.
+# - `push` copies only the two files it produced onto the branch and
+#   dispatches ci.yml and actions-security.yml (a GITHUB_TOKEN push cannot
+#   trigger pull_request runs directly).
+# - `report` mirrors those workflow_dispatch results onto the new head commit
+#   via GitHub's commit statuses API so the PR statusCheckRollup stays
+#   visible.
 
 on:
   pull_request:
     paths:
       - Cargo.toml
       - crates/*/Cargo.toml
+      - Cargo.lock
 
 permissions: {}
 
@@ -78,6 +85,9 @@ jobs:
     permissions:
       contents: write
       actions: write
+    outputs:
+      pushed: ${{ steps.commit.outputs.pushed }}
+      head_sha: ${{ steps.commit.outputs.head_sha }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -90,6 +100,7 @@ jobs:
           path: ${{ runner.temp }}/lockfiles
 
       - name: Push, then start the checks
+        id: commit
         env:
           BRANCH: ${{ github.event.pull_request.head.ref }}
           GH_TOKEN: ${{ github.token }}
@@ -104,6 +115,7 @@ jobs:
           done
           if git diff --quiet -- Cargo.lock cargo-sources.json; then
             echo "Cargo.lock and cargo-sources.json already match."
+            echo "pushed=false" >>"$GITHUB_OUTPUT"
             exit 0
           fi
           git config user.name 'github-actions[bot]'
@@ -111,7 +123,179 @@ jobs:
           git add Cargo.lock cargo-sources.json
           git commit -s -m 'chore(deps): update Cargo.lock and cargo-sources.json'
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
-          # A push made with GITHUB_TOKEN starts no pull_request run, but a
-          # workflow_dispatch does.
+          NEW_SHA=$(git rev-parse HEAD)
+          echo "head_sha=${NEW_SHA}" >>"$GITHUB_OUTPUT"
+          echo "pushed=true" >>"$GITHUB_OUTPUT"
+          # A push made with GITHUB_TOKEN starts no pull_request run, so
+          # dispatch the checks and let `report` mirror their results back
+          # as commit statuses on the new head SHA.
           gh workflow run ci.yml --ref "$BRANCH"
           gh workflow run actions-security.yml --ref "$BRANCH"
+
+  report:
+    needs: push
+    if: needs.push.outputs.pushed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    permissions:
+      actions: read
+      statuses: write
+    steps:
+      - name: Mirror workflow_dispatch check results onto the PR head commit
+        env:
+          HEAD_SHA: ${{ needs.push.outputs.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          status_dir="${RUNNER_TEMP}/statuses"
+          mkdir -p "$status_dir"
+          poll_interval="${REPORT_POLL_INTERVAL:-15}"
+          max_polls="${REPORT_MAX_POLLS:-300}"
+          retry_delay="${REPORT_RETRY_DELAY:-2}"
+          deadline=$((SECONDS + ${REPORT_POLL_TIMEOUT:-4500}))
+
+          mark_status() {
+            local context="$1"
+            local state="$2"
+            printf '%s\n' "$state" >"${status_dir}/${context}"
+          }
+
+          post_status() {
+            local context="$1"
+            local state="$2"
+            local description="$3"
+            local target_url="${4:-}"
+            local -a args=(
+              "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}"
+              --method POST
+              -f "state=$state"
+              -f "context=$context"
+              -f "description=$description"
+            )
+            if [ -n "$target_url" ]; then
+              args+=(-f "target_url=$target_url")
+            fi
+            local attempt
+            for attempt in 1 2 3; do
+              if gh api "${args[@]}" >/dev/null; then
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                sleep "$retry_delay"
+              fi
+            done
+            echo "Error: failed to post '${state}' status for '${context}'" >&2
+            return 1
+          }
+
+          check_workflow() {
+            local name="$1"
+            local runs_json="$2"
+            local status conc url
+            status=$(printf '%s' "$runs_json" | jq -r --arg name "$name" '[.workflow_runs[] | select(.name == $name)] | sort_by(.created_at) | last.status // ""')
+            if [ "$status" != "completed" ]; then
+              return 1
+            fi
+            conc=$(printf '%s' "$runs_json" | jq -r --arg name "$name" '[.workflow_runs[] | select(.name == $name)] | sort_by(.created_at) | last.conclusion // "failure"')
+            url=$(printf '%s' "$runs_json" | jq -r --arg name "$name" '[.workflow_runs[] | select(.name == $name)] | sort_by(.created_at) | last.html_url // ""')
+            if [ "$conc" = "success" ]; then
+              if ! post_status "$name" "success" "${name} passed (${conc})" "$url"; then
+                echo "Warning: failed to post success status for ${name}; will retry" >&2
+                return 1
+              fi
+            else
+              if ! post_status "$name" "failure" "${name} did not pass (${conc})" "$url"; then
+                echo "Warning: failed to post failure status for ${name}; will retry" >&2
+                return 1
+              fi
+            fi
+            mark_status "$name" "done"
+            return 0
+          }
+
+          ci_done=false
+          sec_done=false
+          mark_status "CI" "pending"
+          post_status "CI" "pending" "Waiting for workflow_dispatch CI run"
+          mark_status "actions-security" "pending"
+          post_status "actions-security" "pending" "Waiting for workflow_dispatch actions-security run"
+
+          for _ in $(seq 1 "$max_polls"); do
+            if ! runs_json=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${HEAD_SHA}&event=workflow_dispatch&per_page=20") ||
+               ! printf '%s' "$runs_json" | jq -e '.workflow_runs | type == "array"' >/dev/null 2>&1; then
+              echo "Warning: failed to query workflow_dispatch runs; retrying" >&2
+              if [ "$SECONDS" -ge "$deadline" ]; then
+                break
+              fi
+              sleep "$poll_interval"
+              continue
+            fi
+
+            if [ "$ci_done" = false ] && check_workflow "CI" "$runs_json"; then
+              ci_done=true
+            fi
+            if [ "$sec_done" = false ] && check_workflow "actions-security" "$runs_json"; then
+              sec_done=true
+            fi
+
+            if [ "$ci_done" = true ] && [ "$sec_done" = true ]; then
+              exit 0
+            fi
+
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              break
+            fi
+
+            sleep "$poll_interval"
+          done
+
+          if [ "$ci_done" = false ]; then
+            if post_status "CI" "error" "Timed out waiting for workflow_dispatch CI run"; then
+              mark_status "CI" "done"
+            fi
+          fi
+          if [ "$sec_done" = false ]; then
+            if post_status "actions-security" "error" "Timed out waiting for workflow_dispatch actions-security run"; then
+              mark_status "actions-security" "done"
+            fi
+          fi
+          exit 1
+
+      - name: Do not leave pending statuses behind
+        # A newer push cancels this run or polling fails unexpectedly; close
+        # out any status still pending on the old SHA so it does not stay
+        # pending forever.
+        if: failure() || cancelled()
+        env:
+          HEAD_SHA: ${{ needs.push.outputs.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+          WAS_CANCELLED: ${{ cancelled() }}
+        run: |
+          set -euo pipefail
+
+          status_dir="${RUNNER_TEMP}/statuses"
+          retry_delay="${REPORT_RETRY_DELAY:-2}"
+          if [ "${WAS_CANCELLED:-false}" = "true" ]; then
+            description="Superseded by a newer push"
+          else
+            description="Status reporting failed"
+          fi
+
+          for context in CI actions-security; do
+            state_file="${status_dir}/${context}"
+            if [ -f "$state_file" ] && [ "$(cat "$state_file")" = "pending" ]; then
+              for attempt in 1 2 3; do
+                if gh api "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+                  --method POST -f state=error -f context="$context" \
+                  -f description="$description" >/dev/null; then
+                  break
+                fi
+                if [ "$attempt" -lt 3 ]; then
+                  sleep "$retry_delay"
+                else
+                  echo "Warning: failed to close out pending status for ${context}" >&2
+                fi
+              done
+            fi
+          done
