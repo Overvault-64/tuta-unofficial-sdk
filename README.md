@@ -739,6 +739,9 @@ that failed its checks reads like any other.
 The numbers are passed on as Tuta sets them, so a value Tuta adds later
 arrives unchanged: treat one this list does not name as not confirmed.
 
+A header's `is_draft` is true for a mail in the draft state with a draft body.
+It is not a sender check, and it does not say whether the draft is scheduled.
+
 ## Android and the JVM
 
 `org.tunaos.tuta:tuta-sdk-android` runs the [helper protocol](#the-helper-protocol)
