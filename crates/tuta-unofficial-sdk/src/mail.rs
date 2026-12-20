@@ -2,6 +2,8 @@
 //! headers, one decrypted message, and the read flag.
 
 use crate::{
+    diag,
+    error::api_code,
     ids::{id, Id},
     mail_set_kind::{
         ARCHIVE_FOLDER_TYPE, DRAFT_FOLDER_TYPE, IMPORTED_FOLDER_TYPE, INBOX_FOLDER_TYPE,
@@ -17,7 +19,7 @@ use tutasdk::{
     entities::generated::tutanota::{
         Mail, MailAddress, MailDetails, MailSet, MailSetEntry, TutanotaFile,
     },
-    ListLoadDirection,
+    ApiCallError, ListLoadDirection,
 };
 
 /// The most mails `sync` lists per page.
@@ -396,6 +398,14 @@ fn folder_row(folder: &MailSet, folder_id: Id) -> Folder {
     }
 }
 
+/// Outcomes for a `mark_read` batch whose chunk failed: the failed id keeps
+/// the shared code of the SDK error (session, rate limit, transport, ...).
+fn mark_read_failure(ids: &[Id], applied: usize, error: ApiCallError) -> Vec<IdOutcome> {
+    diag::failed("mark_read: set unread status", &error);
+    let code = api_code(error, Error::RequestFailed, Error::RequestFailed);
+    prefix_outcomes(ids, applied, Some(code))
+}
+
 impl Session {
     /// The folder tree, labels and the IMPORTED set left out.
     pub async fn folders(&self) -> Result<Vec<Folder>> {
@@ -426,14 +436,19 @@ impl Session {
     pub async fn sync(&self, selected: Option<&Id>, page: Page) -> Result<SyncPage> {
         let facade = self.sdk.mail_facade();
         let client = facade.get_crypto_entity_client();
-        let mailbox = facade
-            .load_user_mailbox()
-            .await
-            .map_err(|_| Error::RequestFailed)?;
+        let mailbox = facade.load_user_mailbox().await.map_err(mailbox_ops::fail(
+            "sync: load mailbox",
+            Error::RequestFailed,
+            Error::RequestFailed,
+        ))?;
         let folders: Vec<MailSet> = client
             .load_all(&mailbox.mailSets.mailSets, ListLoadDirection::ASC)
             .await
-            .map_err(|_| Error::RequestFailed)?;
+            .map_err(mailbox_ops::fail(
+                "sync: load folders",
+                Error::RequestFailed,
+                Error::FolderNotFound,
+            ))?;
         let label_ids: HashSet<String> = folders
             .iter()
             .filter(|set| mailbox_ops::is_label(set))
@@ -472,13 +487,18 @@ impl Session {
         let entries: Vec<MailSetEntry> = client
             .load_all(&target.entries, ListLoadDirection::DESC)
             .await
-            .map_err(|_| Error::RequestFailed)?;
+            .map_err(mailbox_ops::fail(
+                "sync: load entries",
+                Error::RequestFailed,
+                Error::FolderNotFound,
+            ))?;
         let mut mails = Vec::new();
         for entry in entries.iter().skip(page.offset).take(page.limit) {
-            let mail: Mail = client
-                .load(&entry.mail)
-                .await
-                .map_err(|_| Error::RequestFailed)?;
+            let mail: Mail = client.load(&entry.mail).await.map_err(mailbox_ops::fail(
+                "sync: load mail",
+                Error::RequestFailed,
+                Error::RequestFailed,
+            ))?;
             mails.push(mail);
         }
         let message_ids = thread::message_ids(&self.sdk, &mails).await;
@@ -517,7 +537,11 @@ impl Session {
             .get_crypto_entity_client()
             .load(mail_id.tuple())
             .await
-            .map_err(|_| Error::RequestFailed)?;
+            .map_err(mailbox_ops::fail(
+                "message: load mail",
+                Error::RequestFailed,
+                Error::RequestFailed,
+            ))?;
         let message_ids = thread::message_ids(&self.sdk, std::slice::from_ref(&mail)).await;
         let message_id = thread::message_id_of(&message_ids, &mail);
         let extensions = MailExtensions::new(self.sdk.clone());
@@ -552,14 +576,13 @@ impl Session {
         let tuples: Vec<_> = ids.iter().map(|id| id.tuple().clone()).collect();
         let mut applied = 0;
         for chunk in tuples.chunks(MAIL_BATCH_LIMIT) {
-            if self
+            if let Err(error) = self
                 .sdk
                 .mail_facade()
                 .set_unread_status_for_mails(chunk.to_vec(), unread)
                 .await
-                .is_err()
             {
-                return Ok(prefix_outcomes(ids, applied, Some(Error::RequestFailed)));
+                return Ok(mark_read_failure(ids, applied, error));
             }
             applied += chunk.len();
         }
@@ -571,7 +594,42 @@ impl Session {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
-    use tutasdk::{date::DateTime, GeneratedId, IdTupleGenerated};
+    use tutasdk::{date::DateTime, rest_error::HttpError, GeneratedId, IdTupleGenerated};
+
+    fn server(source: HttpError) -> ApiCallError {
+        ApiCallError::ServerResponseError { source }
+    }
+
+    #[test]
+    fn mark_read_failure_keeps_the_shared_code() {
+        let ids = ids(&["a/a", "b/b", "c/c"]);
+        let code = |source, applied| {
+            let rows = mark_read_failure(&ids, applied, server(source));
+            serde_json::to_value(&rows[applied]).unwrap()["code"].clone()
+        };
+        let cases = [
+            (HttpError::NotAuthenticatedError, "session_revoked"),
+            (HttpError::SessionExpiredError, "session_revoked"),
+            (HttpError::InvalidSoftwareVersionError, "client_outdated"),
+            (
+                HttpError::TooManyRequestsError {
+                    suspension_time_sec: None,
+                },
+                "rate_limited",
+            ),
+            (HttpError::RequestTimeoutError, "timeout"),
+            (HttpError::InternalServerError, "transport_failed"),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(code(source, 1), json!(expected));
+        }
+        let rows = mark_read_failure(&ids, 1, server(HttpError::NotAuthenticatedError));
+        assert!(serde_json::to_value(&rows[0]).unwrap()["code"].is_null());
+        assert_eq!(
+            serde_json::to_value(&rows[2]).unwrap()["code"],
+            json!("not_attempted")
+        );
+    }
 
     fn ids(values: &[&str]) -> Vec<Id> {
         values.iter().map(|v| Id::parse(v).unwrap()).collect()
