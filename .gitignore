@@ -1,5 +1,4 @@
 /target/
-/prepared/
 /fuzz/target/
 /fuzz/corpus/
 /fuzz/artifacts/
