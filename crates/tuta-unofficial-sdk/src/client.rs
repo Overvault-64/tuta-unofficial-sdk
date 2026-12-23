@@ -466,6 +466,12 @@ impl Session {
         &self.saved.login
     }
 
+    /// The signed-in Tuta library underneath (re-exported as [`crate::tutasdk`]),
+    /// for the requests this crate does not compose.
+    pub fn sdk(&self) -> &Arc<LoggedInSdk> {
+        &self.sdk
+    }
+
     /// Close this session on the server. Idempotent: a session the server
     /// already forgot counts as closed.
     pub async fn revoke(self) -> Result<()> {

@@ -5,7 +5,8 @@
 //! status seen here is what decides whether a failed send went out.
 //!
 //! With diagnostics on it also traces every request as method, service path
-//! and status -- never the query, the body or the ids in the path.
+//! and status -- never the query or the ids in the path -- a draft's and a
+//! submit's body as its shape only, and a failed submit's reply.
 
 use std::{
     future::Future,
@@ -81,6 +82,43 @@ fn service_path(url: &str) -> String {
     path.split('/').take(4).collect::<Vec<_>>().join("/")
 }
 
+/// The requests whose body's shape diagnostics trace: a draft's and its submit.
+const SHAPED_PATHS: [&str; 2] = ["/rest/tutanota/draftservice", SUBMIT_PATH];
+
+/// The request headers naming the model and client versions, traced with a body's shape.
+const VERSION_HEADERS: [&str; 2] = ["v", "cv"];
+
+/// How much of a failed submit's reply body diagnostics trace.
+const ERROR_BODY_CHARS: usize = 500;
+
+/// Strings up to this long are flags, enums or versions ("0", "en"), traced as they are.
+const SHAPED_VERBATIM_CHARS: usize = 3;
+
+/// A JSON body's structure: keys, nulls, booleans and numbers as they are, every longer
+/// string as its length (`"<n>"`), so no content, key or id is traced.
+fn body_shape(body: &[u8]) -> String {
+    fn shape(value: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::String(text) if text.chars().count() > SHAPED_VERBATIM_CHARS => {
+                Value::String(format!("<{}>", text.len()))
+            }
+            Value::Array(items) => Value::Array(items.iter().map(shape).collect()),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(key, field)| (key.clone(), shape(field)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    serde_json::from_slice::<serde_json::Value>(body).map_or_else(
+        |_| format!("<{} bytes, not JSON>", body.len()),
+        |value| shape(&value).to_string(),
+    )
+}
+
 pub(crate) struct Traced(pub(crate) Arc<dyn RestClient>);
 
 #[async_trait::async_trait]
@@ -97,6 +135,14 @@ impl RestClient for Traced {
         if is_submit {
             record(Submit::NoStatus);
         }
+        if diag::enabled() && SHAPED_PATHS.contains(&path.as_str()) {
+            let versions: Vec<String> = VERSION_HEADERS
+                .iter()
+                .filter_map(|name| Some(format!("{name}={}", options.headers.get(*name)?)))
+                .collect();
+            let body = options.body.as_deref().map_or_else(String::new, body_shape);
+            diag::note(&format!("{label} {} body {body}", versions.join(" ")));
+        }
         let result = self.0.request_binary(url, method, options).await;
         match &result {
             Ok(response) => {
@@ -110,6 +156,18 @@ impl RestClient for Traced {
                         .map(|reason| format!(" precondition={reason}"))
                         .unwrap_or_default();
                     diag::note(&format!("{label} -> {}{reason}", response.status));
+                    if is_submit && response.status >= 400 {
+                        let body = response
+                            .body
+                            .as_deref()
+                            .map(String::from_utf8_lossy)
+                            .unwrap_or_default();
+                        diag::note(&format!(
+                            "{label} reply headers {:?} body {:?}",
+                            response.headers,
+                            body.chars().take(ERROR_BODY_CHARS).collect::<String>()
+                        ));
+                    }
                 }
             }
             Err(error) => {

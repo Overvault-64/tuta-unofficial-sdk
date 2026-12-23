@@ -99,6 +99,9 @@ pub use mailbox_ops::{
 pub use send::{OutgoingAttachment, Recipient, SendOutcome, SendRequest, MAX_BODY_BYTES};
 pub use thread::{Action, Thread};
 pub use watch::{Watch, WatchEvent};
+/// The Tuta library and TutaBridge's crate this one is built on, for callers
+/// that reach the library through [`Session::sdk`].
+pub use {tutabridge_tuta, tutasdk};
 
 /// Opt-in diagnostics on stderr: the stage an operation broke in and the
 /// SDK's error, redacted (no addresses, ids, tokens, keys or content).
